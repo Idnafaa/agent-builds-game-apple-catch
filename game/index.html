@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>APPLE CATCH — built from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #79b5e8; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720"></canvas>
+<script>
+"use strict";
+// APPLE CATCH — a cheerful pixel farmer catches falling apples, dodges bombs.
+// One prompt: "Build a tiny browser game: a cheerful farmer sliding a basket
+// left and right to catch falling apples and golden apples, dodging bombs —
+// score, 3 lives, game over screen."
+// Controls: mouse / touch / arrow keys / A-D. ?demo=1 turns on the autopilot.
+
+const W = 1280, H = 720;
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const params = new URLSearchParams(location.search);
+const DEMO = params.get("demo") === "1";
+
+const GROUND_Y = 648;            // top of the ground strip / basket rest line
+const BASKET_W = 140, BASKET_H = 56;
+
+// ---------- state ----------
+let state = "playing";           // "playing" | "over"
+let score = 0, lives = 3;
+let applesCaught = 0, goldCaught = 0, bombsHit = 0;
+let gameTime = 0;                // seconds since play started
+let spawnTimer = 0.4;
+let items = [];                  // {kind, x, y, vy, r, sway, phase}
+let particles = [];              // {x, y, vx, vy, life, color, size}
+let clouds = [
+  { x: 120, y: 90, s: 1.0, v: 12 },
+  { x: 560, y: 60, s: 0.7, v: 18 },
+  { x: 980, y: 130, s: 1.2, v: 9 },
+];
+let shake = 0, flash = 0;
+let basket = { x: W / 2, vx: 0, target: null };
+let keys = {};
+let mouseX = null;
+let fate = [11, 18, 25];         // demo-only scripted bomb moments (game seconds)
+let fateDone = [false, false, false];
+let freezeUntil = 0;             // autopilot frozen while the farmer "gets distracted"
+let overAt = 0;
+
+// ---------- helpers ----------
+function rand(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+function spawn(kind, x, vy) {
+  const base = 250 + gameTime * 7;
+  if (x === undefined) {
+    x = rand(60, W - 60);
+    // in demo mode a random bomb never spawns on top of the basket: the
+    // only bombs that hit are the three scripted ones, so the game-over
+    // beat lands exactly when the video needs it.
+    if (DEMO && kind === "bomb") {
+      for (let tries = 0; tries < 12 && Math.abs(x - basket.x) < 300; tries++) x = rand(60, W - 60);
+    }
+  }
+  items.push({
+    kind,
+    x,
+    y: -30,
+    vy: vy !== undefined ? vy : base * rand(0.9, 1.15) * (kind === "bomb" ? 1.12 : kind === "gold" ? 0.85 : 1),
+    r: kind === "bomb" ? 24 : kind === "gold" ? 21 : 20,
+    sway: rand(0.4, 1.1),
+    phase: rand(0, Math.PI * 2),
+  });
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, Math.PI * 2), sp = rand(60, 260);
+    particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 80, life: rand(0.35, 0.7), color, size: rand(4, 9) });
+  }
+}
+
+function drawHeart(x, y, s, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x, y + s * 0.9);
+  ctx.bezierCurveTo(x - s * 1.2, y, x - s * 0.6, y - s, x, y - s * 0.25);
+  ctx.bezierCurveTo(x + s * 0.6, y - s, x + s * 1.2, y, x, y + s * 0.9);
+  ctx.fill();
+}
+
+function drawApple(x, y, r, gold) {
+  ctx.save();
+  ctx.translate(x, y);
+  // leaf
+  ctx.fillStyle = "#2e9e4f";
+  ctx.beginPath();
+  ctx.ellipse(6, -r - 4, 9, 5, -0.5, 0, Math.PI * 2);
+  ctx.fill();
+  // stem
+  ctx.strokeStyle = "#7a4a21";
+  ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(0, -r); ctx.lineTo(2, -r - 9); ctx.stroke();
+  // body
+  const g = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.15, 0, 0, r * 1.05);
+  if (gold) { g.addColorStop(0, "#ffe98a"); g.addColorStop(0.6, "#f7b500"); g.addColorStop(1, "#c47f00"); }
+  else { g.addColorStop(0, "#ff8a7a"); g.addColorStop(0.6, "#e5382a"); g.addColorStop(1, "#a31d12"); }
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+  // shine
+  ctx.fillStyle = "rgba(255,255,255,0.55)";
+  ctx.beginPath(); ctx.ellipse(-r * 0.35, -r * 0.4, r * 0.22, r * 0.13, -0.6, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawBomb(x, y, r, t) {
+  ctx.save();
+  ctx.translate(x, y);
+  const g = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r);
+  g.addColorStop(0, "#6b6f7a"); g.addColorStop(0.6, "#2b2e36"); g.addColorStop(1, "#0c0d10");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.35)";
+  ctx.beginPath(); ctx.ellipse(-r * 0.35, -r * 0.4, r * 0.2, r * 0.12, -0.6, 0, Math.PI * 2); ctx.fill();
+  // fuse
+  ctx.strokeStyle = "#8a6d3b";
+  ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(0, -r + 2); ctx.quadraticCurveTo(8, -r - 12, 16, -r - 8); ctx.stroke();
+  // spark
+  const flick = 3 + Math.sin(t * 30) * 2;
+  ctx.fillStyle = Math.sin(t * 30) > 0 ? "#ffd23e" : "#ff7b00";
+  ctx.beginPath(); ctx.arc(16, -r - 8, flick + 3, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawTree(x, baseY, s) {
+  ctx.save();
+  ctx.translate(x, baseY);
+  ctx.scale(s, s);
+  ctx.fillStyle = "#7a4a21";
+  ctx.fillRect(-14, -90, 28, 90);
+  ctx.fillStyle = "#2e9e4f";
+  ctx.beginPath(); ctx.arc(0, -120, 62, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(-48, -88, 42, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(48, -88, 42, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#e5382a";
+  for (const [ax, ay] of [[-30, -110], [24, -132], [52, -84], [-52, -78], [4, -96]]) {
+    ctx.beginPath(); ctx.arc(ax, ay, 7, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawFarmerAndBasket() {
+  const bx = basket.x, by = GROUND_Y;
+  ctx.save();
+  // farmer shoulders + head (behind the basket)
+  ctx.fillStyle = "#3b6fd4"; // overalls
+  ctx.beginPath();
+  ctx.roundRect(bx - 52, by - 78, 104, 60, 18);
+  ctx.fill();
+  ctx.fillStyle = "#f6c89f"; // face
+  ctx.beginPath(); ctx.arc(bx, by - 96, 30, 0, Math.PI * 2); ctx.fill();
+  // smile + eyes
+  ctx.fillStyle = "#222";
+  ctx.beginPath(); ctx.arc(bx - 11, by - 100, 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(bx + 11, by - 100, 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#222"; ctx.lineWidth = 3; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.arc(bx, by - 92, 11, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  // straw hat
+  ctx.fillStyle = "#f2c94c";
+  ctx.beginPath(); ctx.ellipse(bx, by - 118, 52, 12, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(bx, by - 120, 26, Math.PI, 0); ctx.fill();
+  ctx.fillRect(bx - 26, by - 124, 52, 6);
+  ctx.fillStyle = "#d35400";
+  ctx.fillRect(bx - 26, by - 122, 52, 7);
+  // basket (in front)
+  const grad = ctx.createLinearGradient(0, by - 46, 0, by + 10);
+  grad.addColorStop(0, "#c98a4b"); grad.addColorStop(1, "#8a5a28");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(bx - BASKET_W / 2, by - 46);
+  ctx.lineTo(bx + BASKET_W / 2, by - 46);
+  ctx.lineTo(bx + BASKET_W / 2 - 14, by + 10);
+  ctx.lineTo(bx - BASKET_W / 2 + 14, by + 10);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "rgba(90,50,10,0.55)"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(bx - BASKET_W / 2 + 8, by - 28); ctx.lineTo(bx + BASKET_W / 2 - 8, by - 28); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(bx - BASKET_W / 2 + 11, by - 10); ctx.lineTo(bx + BASKET_W / 2 - 11, by - 10); ctx.stroke();
+  ctx.fillStyle = "#a06a2f";
+  ctx.fillRect(bx - BASKET_W / 2 - 4, by - 52, BASKET_W + 8, 10);
+  ctx.restore();
+}
+
+// ---------- autopilot ----------
+function autopilot(dt) {
+  if (gameTime < freezeUntil) return; // distracted: stand still, watch the golden apple
+  const lineY = GROUND_Y - 40;
+  // dodge: any bomb projected to land on the basket soon?
+  for (const it of items) {
+    if (it.kind !== "bomb") continue;
+    const tHit = (lineY - it.y) / it.vy;
+    if (tHit > 0 && tHit < 1.4) {
+      const landX = it.x + Math.sin(it.phase + tHit * it.sway * 2) * 12;
+      if (Math.abs(landX - basket.x) < BASKET_W / 2 + 50) {
+        const dir = landX >= basket.x ? -1 : 1;
+        basket.x += dir * 950 * dt;
+        basket.x = clamp(basket.x, BASKET_W / 2 + 8, W - BASKET_W / 2 - 8);
+        return;
+      }
+    }
+  }
+  // chase: nearest apple by time to the basket line (golden apples first if close)
+  let best = null, bestT = Infinity;
+  for (const it of items) {
+    if (it.kind === "bomb") continue;
+    const tHit = (lineY - it.y) / it.vy;
+    if (tHit < 0 || tHit > 2.2) continue;
+    const score_ = tHit - (it.kind === "gold" ? 0.35 : 0);
+    if (score_ < bestT) { bestT = score_; best = it; }
+  }
+  if (best) {
+    const dx = best.x - basket.x;
+    const step = 950 * dt;
+    basket.x += clamp(dx, -step, step);
+  }
+  basket.x = clamp(basket.x, BASKET_W / 2 + 8, W - BASKET_W / 2 - 8);
+}
+
+// ---------- update ----------
+function update(dt) {
+  if (state !== "playing") return;
+  gameTime += dt;
+
+  // demo-only scripted moments: a bomb drops right on the basket while the
+  // farmer is distracted by a golden apple on the far side. Three of them
+  // end the game, on purpose, so the video gets its game-over beat.
+  if (DEMO) {
+    for (let i = 0; i < fate.length; i++) {
+      if (!fateDone[i] && gameTime >= fate[i]) {
+        fateDone[i] = true;
+        spawn("bomb", basket.x, 520);
+        spawn("gold", basket.x > W / 2 ? 110 : W - 110, 300);
+        freezeUntil = gameTime + 1.45;
+      }
+    }
+  }
+
+  // spawning
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    const interval = Math.max(0.42, 0.78 - gameTime * 0.006);
+    spawnTimer = interval * rand(0.8, 1.25);
+    const roll = Math.random();
+    if (roll < 0.70) spawn("apple");
+    else if (roll < 0.82) spawn("gold");
+    else spawn("bomb");
+  }
+
+  // movement input (human) or autopilot
+  if (DEMO) autopilot(dt);
+  else {
+    let dir = 0;
+    if (keys["ArrowLeft"] || keys["a"] || keys["A"]) dir -= 1;
+    if (keys["ArrowRight"] || keys["d"] || keys["D"]) dir += 1;
+    if (mouseX !== null) {
+      const dx = mouseX - basket.x;
+      basket.x += clamp(dx, -980 * dt, 980 * dt);
+      if (Math.abs(dx) < 4) mouseX = null;
+    } else if (dir !== 0) {
+      basket.x += dir * 900 * dt;
+    }
+    basket.x = clamp(basket.x, BASKET_W / 2 + 8, W - BASKET_W / 2 - 8);
+  }
+
+  // items
+  const catchY = GROUND_Y - 40;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    it.y += it.vy * dt;
+    it.x += Math.sin(it.phase + gameTime * it.sway * 2) * 14 * dt;
+    if (it.y - it.r > H) { items.splice(i, 1); continue; }
+    if (it.y + it.r >= catchY && Math.abs(it.x - basket.x) <= BASKET_W / 2 + it.r * 0.45) {
+      if (it.kind === "apple") { score += 10; applesCaught++; burst(it.x, catchY - 10, "#ff5a4a", 10); }
+      if (it.kind === "gold") { score += 50; goldCaught++; burst(it.x, catchY - 10, "#ffd23e", 16); }
+      if (it.kind === "bomb") {
+        lives--; bombsHit++;
+        shake = 0.35; flash = 0.4;
+        burst(it.x, catchY - 10, "#3a3d46", 18);
+        burst(it.x, catchY - 10, "#ff7b00", 10);
+        if (lives <= 0) { state = "over"; overAt = gameTime; }
+      }
+      items.splice(i, 1);
+    }
+  }
+
+  // particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (const c of clouds) { c.x += c.v * dt; if (c.x > W + 160) c.x = -160; }
+  if (shake > 0) shake -= dt;
+  if (flash > 0) flash -= dt;
+}
+
+// ---------- draw ----------
+function draw(t) {
+  ctx.save();
+  if (shake > 0) ctx.translate(rand(-6, 6) * shake * 10, rand(-4, 4) * shake * 10);
+
+  // sky
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, "#6db7f0"); sky.addColorStop(0.55, "#a8d8f8"); sky.addColorStop(1, "#dff3d8");
+  ctx.fillStyle = sky; ctx.fillRect(-20, -20, W + 40, H + 40);
+
+  // sun
+  ctx.fillStyle = "#ffd93b";
+  ctx.beginPath(); ctx.arc(1120, 96, 52, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "rgba(255,217,59,0.35)";
+  ctx.beginPath(); ctx.arc(1120, 96, 74, 0, Math.PI * 2); ctx.fill();
+
+  // clouds
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  for (const c of clouds) {
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, 62 * c.s, 20 * c.s, 0, 0, Math.PI * 2);
+    ctx.ellipse(c.x - 38 * c.s, c.y + 8 * c.s, 38 * c.s, 15 * c.s, 0, 0, Math.PI * 2);
+    ctx.ellipse(c.x + 40 * c.s, c.y + 8 * c.s, 40 * c.s, 16 * c.s, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // distant hills
+  ctx.fillStyle = "#8fce7e";
+  ctx.beginPath(); ctx.moveTo(0, 560); ctx.quadraticCurveTo(320, 470, 640, 545);
+  ctx.quadraticCurveTo(960, 610, 1280, 520); ctx.lineTo(1280, 720); ctx.lineTo(0, 720); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#6db85f";
+  ctx.beginPath(); ctx.moveTo(0, 600); ctx.quadraticCurveTo(420, 540, 800, 600);
+  ctx.quadraticCurveTo(1080, 640, 1280, 590); ctx.lineTo(1280, 720); ctx.lineTo(0, 720); ctx.closePath(); ctx.fill();
+
+  drawTree(92, GROUND_Y + 72, 1.05);
+  drawTree(1192, GROUND_Y + 72, 0.95);
+
+  // ground
+  ctx.fillStyle = "#58a447";
+  ctx.fillRect(0, GROUND_Y + 10, W, H - GROUND_Y - 10);
+  ctx.fillStyle = "#79c25f";
+  ctx.fillRect(0, GROUND_Y + 10, W, 10);
+  ctx.fillStyle = "rgba(255,255,255,0.25)";
+  for (let x = 30; x < W; x += 90) { ctx.fillRect(x, GROUND_Y + 34, 26, 4); ctx.fillRect(x + 40, GROUND_Y + 58, 20, 4); }
+
+  // falling items (behind farmer)
+  for (const it of items) {
+    if (it.kind === "bomb") drawBomb(it.x, it.y, it.r, t);
+    else drawApple(it.x, it.y, it.r, it.kind === "gold");
+  }
+
+  drawFarmerAndBasket();
+
+  // particles
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / 0.7);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "rgba(16,40,24,0.55)";
+  ctx.beginPath(); ctx.roundRect(18, 16, 250, 64, 14); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "700 15px 'Courier New', monospace";
+  ctx.fillText("S C O R E", 36, 40);
+  ctx.font = "700 34px 'Courier New', monospace";
+  ctx.fillText(String(score), 36, 68);
+
+  ctx.fillStyle = "rgba(16,40,24,0.55)";
+  ctx.beginPath(); ctx.roundRect(W - 268, 16, 250, 64, 14); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "700 15px 'Courier New', monospace";
+  ctx.fillText("L I V E S", W - 250, 40);
+  for (let i = 0; i < 3; i++) {
+    drawHeart(W - 228 + i * 52, 58, 15, i < lives ? "#ff4d6d" : "rgba(255,255,255,0.28)");
+  }
+
+  ctx.fillStyle = "rgba(16,40,24,0.55)";
+  ctx.beginPath(); ctx.roundRect(W / 2 - 105, 16, 210, 40, 12); ctx.fill();
+  ctx.fillStyle = "#fff3b0";
+  ctx.font = "700 22px 'Courier New', monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("🍎 APPLE CATCH", W / 2, 44);
+  ctx.textAlign = "left";
+
+  if (DEMO) {
+    ctx.fillStyle = "rgba(16,40,24,0.5)";
+    ctx.font = "700 14px 'Courier New', monospace";
+    ctx.textAlign = "right";
+    ctx.fillText("AUTOPILOT DEMO", W - 18, H - 16);
+    ctx.textAlign = "left";
+  }
+
+  // bomb-hit flash
+  if (flash > 0) {
+    ctx.fillStyle = `rgba(255,40,30,${flash * 0.45})`;
+    ctx.fillRect(-20, -20, W + 40, H + 40);
+  }
+
+  // game over panel
+  if (state === "over") {
+    ctx.fillStyle = "rgba(10,25,16,0.62)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "rgba(255,255,255,0.96)";
+    ctx.beginPath(); ctx.roundRect(W / 2 - 330, 190, 660, 320, 24); ctx.fill();
+    ctx.fillStyle = "#1c2b1a";
+    ctx.textAlign = "center";
+    ctx.font = "700 64px 'Courier New', monospace";
+    ctx.fillText("GAME OVER", W / 2, 280);
+    ctx.font = "700 26px 'Courier New', monospace";
+    ctx.fillStyle = "#c0392b";
+    ctx.fillText("Final score: " + score, W / 2, 330);
+    ctx.fillStyle = "#3a5a34";
+    ctx.font = "700 20px 'Courier New', monospace";
+    ctx.fillText(applesCaught + " apples · " + goldCaught + " golden · " + bombsHit + " bombs", W / 2, 368);
+    ctx.fillStyle = "#1c2b1a";
+    ctx.fillText("Built from one prompt, in one session.", W / 2, 414);
+    ctx.fillStyle = "#888";
+    ctx.font = "700 17px 'Courier New', monospace";
+    ctx.fillText("Press R or tap to play again", W / 2, 462);
+    ctx.textAlign = "left";
+  }
+  ctx.restore();
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw(now / 1000);
+  requestAnimationFrame(frame);
+}
+
+function restart() {
+  state = "playing";
+  score = 0; lives = 3;
+  applesCaught = 0; goldCaught = 0; bombsHit = 0;
+  gameTime = 0; spawnTimer = 0.4;
+  items = []; particles = [];
+  fateDone = [false, false, false];
+  freezeUntil = 0;
+  basket.x = W / 2;
+}
+
+window.addEventListener("keydown", (e) => {
+  keys[e.key] = true;
+  if ((e.key === "r" || e.key === "R") && state === "over") restart();
+  if (e.key.startsWith("Arrow")) e.preventDefault();
+});
+window.addEventListener("keyup", (e) => { keys[e.key] = false; });
+canvas.addEventListener("pointermove", (e) => {
+  const r = canvas.getBoundingClientRect();
+  mouseX = (e.clientX - r.left) * (W / r.width);
+});
+canvas.addEventListener("pointerdown", (e) => {
+  if (state === "over") restart();
+  else {
+    const r = canvas.getBoundingClientRect();
+    mouseX = (e.clientX - r.left) * (W / r.width);
+  }
+});
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
